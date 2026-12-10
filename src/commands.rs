@@ -137,23 +137,30 @@ pub fn program_detail(client: &mut Client, id: u32, as_json: bool) -> Result<()>
         print_json(&data);
         return Ok(());
     }
-    let rows = vec![
-        vec!["ID".into(), i(&data, "uid").to_string()],
-        vec!["Name".into(), s(&data, "name").trim().to_string()],
-        vec!["Active".into(), yesno(b(&data, "active")).into()],
-        vec!["Start time".into(), s(&data, "startTime")],
-        vec!["Next run".into(), s(&data, "nextRun")],
-        vec!["Status".into(), program_status(i(&data, "status")).into()],
-        vec!["Cycles".into(), i(&data, "cycles").to_string()],
-        vec!["Soak".into(), fmt_duration(i(&data, "soak"))],
-        vec!["Frequency".into(), describe_frequency(&data)],
+    print_table(&["Field", "Value"], &program_fields(&data));
+    print_program_zones(&data);
+    Ok(())
+}
+
+fn program_fields(data: &Value) -> Vec<Vec<String>> {
+    vec![
+        vec!["ID".into(), i(data, "uid").to_string()],
+        vec!["Name".into(), s(data, "name").trim().to_string()],
+        vec!["Active".into(), yesno(b(data, "active")).into()],
+        vec!["Start time".into(), s(data, "startTime")],
+        vec!["Next run".into(), s(data, "nextRun")],
+        vec!["Status".into(), program_status(i(data, "status")).into()],
+        vec!["Cycles".into(), i(data, "cycles").to_string()],
+        vec!["Soak".into(), fmt_duration(i(data, "soak"))],
+        vec!["Frequency".into(), describe_frequency(data)],
         vec![
             "Weather adjust".into(),
-            yesno(!b(&data, "ignoreInternetWeather")).into(),
+            yesno(!b(data, "ignoreInternetWeather")).into(),
         ],
-    ];
-    print_table(&["Field", "Value"], &rows);
+    ]
+}
 
+fn print_program_zones(data: &Value) {
     let empty = vec![];
     let times = data
         .get("wateringTimes")
@@ -173,7 +180,6 @@ pub fn program_detail(client: &mut Client, id: u32, as_json: bool) -> Result<()>
         println!("\nPer-zone watering:");
         print_table(&["Zone", "Name", "Active", "Duration", "Adjust"], &zrows);
     }
-    Ok(())
 }
 
 /// Decode the `frequency` object into a human string.
@@ -265,32 +271,7 @@ pub fn log(client: &mut Client, days: u32, as_json: bool) -> Result<()> {
         println!("No watering log entries.");
         return Ok(());
     }
-    let mut rows = Vec::new();
-    for day in log_days {
-        let date = s(day, "date");
-        let programs = day.get("programs").and_then(|p| p.as_array());
-        let Some(programs) = programs else { continue };
-        for prog in programs {
-            let pid = i(prog, "id");
-            let zones = prog.get("zones").and_then(|z| z.as_array());
-            let Some(zones) = zones else { continue };
-            for zone in zones {
-                let uid = i(zone, "uid");
-                let cycles = zone.get("cycles").and_then(|c| c.as_array());
-                let Some(cycles) = cycles else { continue };
-                for cycle in cycles {
-                    rows.push(vec![
-                        date.clone(),
-                        pid.to_string(),
-                        uid.to_string(),
-                        s(cycle, "startTime"),
-                        fmt_duration(i(cycle, "userDuration")),
-                        fmt_duration(i(cycle, "realDuration")),
-                    ]);
-                }
-            }
-        }
-    }
+    let rows: Vec<Vec<String>> = log_days.iter().flat_map(log_day_rows).collect();
     if rows.is_empty() {
         println!("No watering activity in the last {days} day(s).");
         return Ok(());
@@ -302,6 +283,38 @@ pub fn log(client: &mut Client, days: u32, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Array field `key` of `value`, or an empty slice when absent.
+fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// One row per watering cycle recorded for a log day.
+fn log_day_rows(day: &Value) -> Vec<Vec<String>> {
+    let date = s(day, "date");
+    let mut rows = Vec::new();
+    for prog in array_field(day, "programs") {
+        let pid = i(prog, "id");
+        for zone in array_field(prog, "zones") {
+            let uid = i(zone, "uid");
+            for cycle in array_field(zone, "cycles") {
+                rows.push(vec![
+                    date.clone(),
+                    pid.to_string(),
+                    uid.to_string(),
+                    s(cycle, "startTime"),
+                    fmt_duration(i(cycle, "userDuration")),
+                    fmt_duration(i(cycle, "realDuration")),
+                ]);
+            }
+        }
+    }
+    rows
+}
+
 pub fn restrictions(client: &mut Client, as_json: bool) -> Result<()> {
     let global = client.get("restrictions/global")?;
     let current = client.get("restrictions/currently")?;
@@ -310,44 +323,50 @@ pub fn restrictions(client: &mut Client, as_json: bool) -> Result<()> {
         return Ok(());
     }
     println!("Currently active restrictions:");
-    let rows = vec![
-        vec!["Hourly".into(), yesno(b(&current, "hourly")).into()],
-        vec!["Freeze".into(), yesno(b(&current, "freeze")).into()],
-        vec!["Month".into(), yesno(b(&current, "month")).into()],
-        vec!["Weekday".into(), yesno(b(&current, "weekDay")).into()],
-        vec!["Rain delay".into(), yesno(b(&current, "rainDelay")).into()],
-        vec![
-            "Rain sensor".into(),
-            yesno(b(&current, "rainSensor")).into(),
-        ],
-    ];
-    print_table(&["Restriction", "Active"], &rows);
+    print_table(
+        &["Restriction", "Active"],
+        &current_restriction_rows(&current),
+    );
 
     println!("\nGlobal settings:");
-    let grows = vec![
+    print_table(&["Setting", "Value"], &global_setting_rows(&global));
+    Ok(())
+}
+
+fn current_restriction_rows(current: &Value) -> Vec<Vec<String>> {
+    vec![
+        vec!["Hourly".into(), yesno(b(current, "hourly")).into()],
+        vec!["Freeze".into(), yesno(b(current, "freeze")).into()],
+        vec!["Month".into(), yesno(b(current, "month")).into()],
+        vec!["Weekday".into(), yesno(b(current, "weekDay")).into()],
+        vec!["Rain delay".into(), yesno(b(current, "rainDelay")).into()],
+        vec!["Rain sensor".into(), yesno(b(current, "rainSensor")).into()],
+    ]
+}
+
+fn global_setting_rows(global: &Value) -> Vec<Vec<String>> {
+    vec![
         vec![
             "Freeze protect".into(),
-            yesno(b(&global, "freezeProtectEnabled")).into(),
+            yesno(b(global, "freezeProtectEnabled")).into(),
         ],
         vec![
             "Freeze temp".into(),
-            format!("{}C", i(&global, "freezeProtectTemp")),
+            format!("{}C", i(global, "freezeProtectTemp")),
         ],
         vec![
             "Hot-day extra watering".into(),
-            yesno(b(&global, "hotDaysExtraWatering")).into(),
+            yesno(b(global, "hotDaysExtraWatering")).into(),
         ],
         vec![
             "No-water weekdays".into(),
-            weekday_string(&s(&global, "noWaterInWeekDays")),
+            weekday_string(&s(global, "noWaterInWeekDays")),
         ],
         vec![
             "Rain delay duration".into(),
-            format!("{} day(s)", i(&global, "rainDelayDuration")),
+            format!("{} day(s)", i(global, "rainDelayDuration")),
         ],
-    ];
-    print_table(&["Setting", "Value"], &grows);
-    Ok(())
+    ]
 }
 
 pub fn mixer(client: &mut Client, as_json: bool) -> Result<()> {
